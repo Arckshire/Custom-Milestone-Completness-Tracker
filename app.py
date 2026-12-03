@@ -17,6 +17,9 @@ MILESTONES = {
 
 ATTR_NAME_RE = re.compile(r"^(?:attr|adr|attribute) ?(\d+) name$")
 
+T_COMP = "Milestone Completeness incl. Transit Stops %"
+T_ACH = "Milestone Achieved incl. Transit Stops %"
+
 
 # ---------------- helpers ----------------
 def norm(s):
@@ -124,6 +127,14 @@ def load_file(name, data):
 # ---------------- sidebar: milestones ----------------
 st.sidebar.header("Milestones to count")
 selected = [label for label in MILESTONES if st.sidebar.checkbox(label, value=True)]
+
+st.sidebar.divider()
+transit_mode = st.sidebar.toggle(
+    "Transit stops mode",
+    value=False,
+    help="Adds two extra metrics based on the 'Nb Milestones Expected' and 'Nb Milestones Received' "
+    "columns, which include transit stops. Everything else stays exactly the same.",
+)
 
 files = st.file_uploader(
     "Upload Excel / CSV files (one or many carriers)",
@@ -282,6 +293,22 @@ for fname, sheet_name, df, L in sheets_loaded:
     d["complete"] = present.all(axis=1).values & d["tracked"].values
     all_tracked.append(d[d["tracked"]][["pings", "interval"]])
 
+    # Transit stops mode: counts of milestones (incl. transit stops) expected / received per shipment
+    if transit_mode:
+        t_exp_col = find_col(df, "nb milestones expected", contains=["milestones", "expected"])
+        t_rec_col = find_col(df, "nb milestones received", contains=["milestones", "received"])
+        if t_exp_col is None or t_rec_col is None:
+            problems.append(
+                f"{fname} [{sheet_name}]: 'Nb Milestones Expected' / 'Nb Milestones Received' column not found "
+                "- transit stop metrics blank"
+            )
+            d["t_exp"] = np.nan
+            d["t_rec"] = np.nan
+        else:
+            d["t_exp"] = pd.to_numeric(df[t_exp_col], errors="coerce").values
+            # blank 'received' on a shipment that expects milestones = none received
+            d["t_rec"] = pd.to_numeric(df[t_rec_col], errors="coerce").fillna(0).values
+
     for (cust, carr), g in d.groupby(["Customer", "Carrier"], dropna=False):
         total = len(g)
         tracked = int(g["tracked"].sum())
@@ -290,21 +317,34 @@ for fname, sheet_name, df, L in sheets_loaded:
         gt = g[g["tracked"]]  # everything below is for tracked shipments only
         ms_got = int(gt["ms_received"].sum())
         ms_exp = tracked * len(selected)
-        rows.append(
+        row = {
+            "File": fname,
+            "Customer": cust,
+            "Carrier": carr,
+            "Total Shipments": total,
+            "Tracked": tracked,
+            "Untracked": untracked,
+            "Tracked %": round(tracked / total * 100, 2) if total else 0.0,
+            "Untracked %": round(untracked / total * 100, 2) if total else 0.0,
+            "Milestone Complete (of tracked)": comp,
+            "Milestone Completeness %": round(comp / tracked * 100, 2) if tracked else 0.0,
+            "Milestones Received": ms_got,
+            "Milestones Expected": ms_exp,
+            "Milestone Achieved %": round(ms_got / ms_exp * 100, 2) if ms_exp else 0.0,
+        }
+        if transit_mode:
+            # only tracked shipments that have an expected count > 0 can be judged
+            tv = gt[gt["t_exp"] > 0]
+            t_n = len(tv)
+            t_comp = int((tv["t_rec"] >= tv["t_exp"]).sum())
+            t_rec_sum = float(tv["t_rec"].sum())
+            t_exp_sum = float(tv["t_exp"].sum())
+            row[T_COMP] = round(t_comp / t_n * 100, 2) if t_n else np.nan
+            row[T_ACH] = round(t_rec_sum / t_exp_sum * 100, 2) if t_exp_sum else np.nan
+            row["_t_comp"], row["_t_n"] = t_comp, t_n
+            row["_t_rec"], row["_t_exp"] = t_rec_sum, t_exp_sum
+        row.update(
             {
-                "File": fname,
-                "Customer": cust,
-                "Carrier": carr,
-                "Total Shipments": total,
-                "Tracked": tracked,
-                "Untracked": untracked,
-                "Tracked %": round(tracked / total * 100, 2) if total else 0.0,
-                "Untracked %": round(untracked / total * 100, 2) if total else 0.0,
-                "Milestone Complete (of tracked)": comp,
-                "Milestone Completeness %": round(comp / tracked * 100, 2) if tracked else 0.0,
-                "Milestones Received": ms_got,
-                "Milestones Expected": ms_exp,
-                "Milestone Achieved %": round(ms_got / ms_exp * 100, 2) if ms_exp else 0.0,
                 **{
                     f"{label} %": round(gt[f"ms_{label}"].sum() / tracked * 100, 2) if tracked else 0.0
                     for label in selected
@@ -316,6 +356,7 @@ for fname, sheet_name, df, L in sheets_loaded:
                 "Median Pings / Shipment": round(gt["pings"].median(), 2),
             }
         )
+        rows.append(row)
 
 for p in problems:
     st.error(p)
@@ -377,6 +418,32 @@ for col, label in zip(mcols, selected):
         delta_color="off",
     )
 
+if transit_mode:
+    t_comp_all = int(res["_t_comp"].sum())
+    t_n_all = int(res["_t_n"].sum())
+    t_rec_all = res["_t_rec"].sum()
+    t_exp_all = res["_t_exp"].sum()
+    st.markdown("**Transit stops mode**")
+    t1, t2 = st.columns(2)
+    t1.metric(
+        "Milestone Completeness incl. Transit Stops",
+        f"{t_comp_all / t_n_all * 100:.2f}%" if t_n_all else "n/a",
+        f"{t_comp_all:,} of {t_n_all:,} tracked",
+        delta_color="off",
+        help="Share of tracked shipments where Nb Milestones Received >= Nb Milestones Expected.",
+    )
+    t2.metric(
+        "Milestone Achieved incl. Transit Stops",
+        f"{t_rec_all / t_exp_all * 100:.2f}%" if t_exp_all else "n/a",
+        f"{t_rec_all:,.0f} of {t_exp_all:,.0f} milestones",
+        delta_color="off",
+        help="Sum of Nb Milestones Received / sum of Nb Milestones Expected, over tracked shipments.",
+    )
+    st.caption(
+        "Transit stop metrics use the 'Nb Milestones Expected' and 'Nb Milestones Received' columns, "
+        "tracked shipments only. Shipments with a blank or zero expected count are left out of these two metrics."
+    )
+
 # Ping stats are pooled over all tracked shipments (not an average of per-row averages)
 pool = pd.concat(all_tracked) if all_tracked else pd.DataFrame(columns=["pings", "interval"])
 
@@ -409,6 +476,8 @@ st.dataframe(
         "Untracked %": pct,
         "Milestone Completeness %": pct,
         "Milestone Achieved %": pct,
+        T_COMP: pct,
+        T_ACH: pct,
         **{f"{label} %": pct for label in selected},
         "Avg Ping Interval (min)": num,
         "Median Ping Interval (min)": num,
