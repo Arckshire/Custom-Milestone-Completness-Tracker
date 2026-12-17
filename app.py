@@ -305,9 +305,27 @@ for fname, sheet_name, df, L in sheets_loaded:
             d["t_exp"] = np.nan
             d["t_rec"] = np.nan
         else:
-            d["t_exp"] = pd.to_numeric(df[t_exp_col], errors="coerce").values
+            t_exp = pd.to_numeric(df[t_exp_col], errors="coerce").values
             # blank 'received' on a shipment that expects milestones = none received
-            d["t_rec"] = pd.to_numeric(df[t_rec_col], errors="coerce").fillna(0).values
+            t_rec = pd.to_numeric(df[t_rec_col], errors="coerce").fillna(0).values
+            # Unticked pickup/drop-off milestones are taken out of the transit counts too:
+            # always off 'expected', and off 'received' only when that shipment actually has the timestamp.
+            # So a missing unticked milestone is not held against the shipment, but a missing
+            # transit stop (or ticked milestone) still is.
+            unticked = [label for label in MILESTONES if label not in selected]
+            for label in unticked:
+                ucol = find_milestone_col(df, MILESTONES[label])
+                t_exp = t_exp - 1
+                if ucol is None:
+                    problems.append(
+                        f"{fname} [{sheet_name}]: column for unticked '{label}' not found - "
+                        "transit stop metrics assume it was not received"
+                    )
+                else:
+                    t_rec = t_rec - has_value(df[ucol]).values.astype(int)
+            d["t_exp"] = t_exp
+            # floor at 0 in case the file's received count is lower than the timestamps present
+            d["t_rec"] = np.clip(t_rec, 0, None)
 
     for (cust, carr), g in d.groupby(["Customer", "Carrier"], dropna=False):
         total = len(g)
@@ -443,6 +461,13 @@ if transit_mode:
         "Transit stop metrics use the 'Nb Milestones Expected' and 'Nb Milestones Received' columns, "
         "tracked shipments only. Shipments with a blank or zero expected count are left out of these two metrics."
     )
+    _unticked = [label for label in MILESTONES if label not in selected]
+    if _unticked:
+        st.caption(
+            "Unticked milestones left out of the transit stop metrics: " + ", ".join(_unticked) + ". "
+            "Each is removed from every shipment's expected count, and from its received count only "
+            "when that shipment actually has the timestamp."
+        )
 
 # Ping stats are pooled over all tracked shipments (not an average of per-row averages)
 pool = pd.concat(all_tracked) if all_tracked else pd.DataFrame(columns=["pings", "interval"])
